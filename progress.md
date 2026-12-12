@@ -18,6 +18,9 @@ Done
 - Demo seed (`npm run db:seed`), Dockerfile, docker-compose for Postgres + Redis, GitHub Actions CI.
 - Tests: unit (phone, time) and 10 e2e scenarios, all passing.
 
+Web app
+- The web client is in `chamberline-frontened` (Next.js 16), built against this API on 2026-12-12. It uses every endpoint above except billing.
+
 Next
 - BullMQ worker for SMS with two gateways, delivery-report webhook, monthly SMS quota per doctor.
 - "Your turn soon" SMS when a patient is five places away.
@@ -25,3 +28,4 @@ Next
 - Consent records before clinical data; patient merge.
 - Billing module (plans, invoices, bKash/SSLCommerz).
 - OpenAPI export for the Flutter client.
+- Generate sessions ahead of time (a daily job for the next 14 days). Today they're created when an organization opens a date, so `GET /doctor/sessions` only shows dates a centre has already opened.
