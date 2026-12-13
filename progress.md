@@ -2,6 +2,13 @@
 
 Newest first. Update after every finished task.
 
+## 2026-12-13: share links and custom domains (paused for design)
+
+Paused
+- Tuhin asked for every page to be designed in Figma first, so this build is on hold until he approves the designs.
+- Saved so far: readable slug helper for public links (`src/common/slug.ts`, `/dr/farhana-rahman`, `/c/green-life-diagnostic`) with unit tests. Nothing else of this feature is in the code yet.
+- Still to build once designs are approved: doctor and centre booking pages with SMS-code booking, Share page with QR code, custom domains (DNS check, Caddy "ask" endpoint, Pro plan only), app link files for the mobile app.
+
 ## 2026-12-12: v0.1 foundation and live queue
 
 Done
