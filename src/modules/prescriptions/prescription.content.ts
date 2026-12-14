@@ -40,6 +40,24 @@ export const prescriptionContentSchema = z.object({
 
 export type PrescriptionContent = z.infer<typeof prescriptionContentSchema>;
 
+/**
+ * What a draft may hold while the doctor is still typing: a medicine without its dose yet,
+ * "120/" on the way to "120/80", a pulse of "8" on the way to "84". Finalize checks the strict schema.
+ */
+const draftNumber = (max: number) => z.coerce.number().min(0).max(max).nullish();
+export const draftContentSchema = prescriptionContentSchema.extend({
+  vitals: z
+    .object({
+      bp: z.string().trim().regex(/^[\d/]{0,7}$/, 'Write blood pressure like 120/80').default(''),
+      pulse: draftNumber(250),
+      tempF: draftNumber(110),
+      weightKg: draftNumber(300),
+      spo2: draftNumber(100),
+    })
+    .default({ bp: '' }),
+  medicines: z.array(medicineSchema.extend({ name: text(80), dose: text(40) })).max(30).default([]),
+});
+
 export const emptyContent = (): PrescriptionContent => prescriptionContentSchema.parse({});
 
 /** A prescription can be finalized only once it says something the patient can act on. */

@@ -11,6 +11,7 @@ Done
 - Queue desk additions: check-in (`POST /serials/:id/arrive`), recall (`POST /sessions/:id/recall`, the TV gets `lastCallAt` to flash), calling a booked patient marks them arrived, `notify: false` to skip the SMS.
 - Prescriptions: encrypted content (AES-256-GCM, `CLINICAL_DATA_KEY`), drafts for the author only, finalize with a sanity check, locked versions and amendments, prescription per serial, patient prescription list with one-line summaries, view audit, the doctor's medicine shortlist for autocomplete. Consent is required first.
 - Seed: a doctor login (01811000002 / chamberline), bookings for the next days, a finalized prescription for Rahim Uddin.
+- Drafts save against a lenient schema (half-typed medicine rows, "120/") so the web app can autosave while the doctor types; finalize re-checks strictly and answers 400 with the fields to fix.
 - Tests: 13 e2e scenarios (patients, bookings and moves, recall, the whole prescription life cycle incl. encryption at rest and cross-centre checks) and 17 unit tests, all passing. Build passes.
 
 To do on deploy

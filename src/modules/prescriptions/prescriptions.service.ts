@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, desc, eq, ilike, ne, or, sql } from 'drizzle-orm';
 import type { OrgContext } from '../../common/auth/auth.types';
@@ -10,7 +10,7 @@ import { chambers, doctorMedicines, doctors, organizations, patients, prescripti
 import { AuditService } from '../audit/audit.service';
 import { PatientsService } from '../patients/patients.service';
 import { onlyOwnSessions } from '../scheduling/scheduling.service';
-import { emptyContent, finalizeProblem, prescriptionContentSchema, type PrescriptionContent } from './prescription.content';
+import { draftContentSchema, emptyContent, finalizeProblem, prescriptionContentSchema, type PrescriptionContent } from './prescription.content';
 
 type Row = typeof prescriptions.$inferSelect;
 
@@ -47,7 +47,7 @@ export class PrescriptionsService {
   }
 
   private open(row: Pick<Row, 'id' | 'contentEnc'>): PrescriptionContent {
-    return prescriptionContentSchema.parse(JSON.parse(this.cipher.decrypt(row.contentEnc, row.id)));
+    return draftContentSchema.parse(JSON.parse(this.cipher.decrypt(row.contentEnc, row.id)));
   }
 
   private requireDoctor(org: OrgContext) {
@@ -222,7 +222,14 @@ export class PrescriptionsService {
   async finalize(org: OrgContext, userId: string, id: string, content?: PrescriptionContent) {
     const result = await this.db.tenant(org.id, async (tx) => {
       const current = await this.loadOwnDraft(tx, org, id);
-      const final = content ?? this.open(current);
+      const checked = prescriptionContentSchema.safeParse(content ?? this.open(current));
+      if (!checked.success) {
+        throw new BadRequestException({
+          message: checked.error.issues[0]?.message ?? 'Some fields need fixing',
+          fields: checked.error.issues.map((i) => ({ path: `content.${i.path.join('.')}`, message: i.message })),
+        });
+      }
+      const final = checked.data;
       const problem = finalizeProblem(final);
       if (problem) throw new ConflictException(problem);
       const now = new Date();

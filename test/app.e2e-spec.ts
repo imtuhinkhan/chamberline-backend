@@ -330,8 +330,13 @@ describe('Chamberline API (e2e)', () => {
       followUp: { inDays: 7 },
     };
     await doc.patch(`/prescriptions/${draft.body.id}`, { content: { ...content, vitals: { bp: '130-85' } } }).expect(400);
+    // A draft keeps half-typed rows (autosave while typing), but finalize won't take them.
+    const halfTyped = { ...content, vitals: { bp: '130/' }, medicines: [...content.medicines, { name: 'Ome', dose: '' }] };
+    await doc.patch(`/prescriptions/${draft.body.id}`, { content: halfTyped }).expect(200);
+    const rejected = await doc.post(`/prescriptions/${draft.body.id}/finalize`).expect(400);
+    expect(rejected.body.fields.map((f: { path: string }) => f.path)).toEqual(expect.arrayContaining(['content.medicines.1.dose']));
     await doc.patch(`/prescriptions/${draft.body.id}`, { content }).expect(200);
-    const final = await doc.post(`/prescriptions/${draft.body.id}/finalize`).expect(200);
+    const final =await doc.post(`/prescriptions/${draft.body.id}/finalize`).expect(200);
     expect(final.body).toMatchObject({ status: 'final', content: { diagnosis: 'Viral fever', advice: 'প্রচুর পানি পান করবেন' } });
     await doc.patch(`/prescriptions/${draft.body.id}`, { content }).expect(409); // locked
 

@@ -4,12 +4,13 @@ import { z } from 'zod';
 import type { AuthUser, OrgContext } from '../../common/auth/auth.types';
 import { CurrentOrg, CurrentUser, DESK_ROLES, InOrg } from '../../common/auth/decorators';
 import { ZodPipe, zUuid } from '../../common/zod';
-import { prescriptionContentSchema } from './prescription.content';
+import { draftContentSchema } from './prescription.content';
 import { PrescriptionsService } from './prescriptions.service';
 
-const createSchema = z.object({ patientId: zUuid, serialId: zUuid.nullish(), content: prescriptionContentSchema.optional() });
-const contentBody = z.object({ content: prescriptionContentSchema });
-const finalizeBody = z.object({ content: prescriptionContentSchema.optional() });
+const createSchema = z.object({ patientId: zUuid, serialId: zUuid.nullish(), content: draftContentSchema.optional() });
+// Drafts save as the doctor types, so they take the lenient schema. Finalize re-checks strictly.
+const contentBody = z.object({ content: draftContentSchema });
+const finalizeBody = z.object({ content: draftContentSchema.optional() });
 
 @ApiTags('prescriptions')
 @ApiBearerAuth()
