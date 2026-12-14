@@ -384,4 +384,25 @@ describe('Chamberline API (e2e)', () => {
       await app.end();
     }
   });
+  it('keeps row-level security on for every table, and the app role cannot read sign-in secrets', async () => {
+    const owner = new Pool({ connectionString: process.env.DATABASE_URL_OWNER });
+    try {
+      const { rows } = await owner.query(
+        `select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+         where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity and c.relname <> '__drizzle_migrations'`,
+      );
+      expect(rows.map((r) => r.relname)).toEqual([]);
+    } finally {
+      await owner.end();
+    }
+    const app = new Pool({ connectionString: process.env.DATABASE_URL_APP });
+    try {
+      const users = await app.query('select count(*)::int as n from users');
+      expect(users.rows[0].n).toBeGreaterThan(0);
+      await expect(app.query('select * from otp_codes')).rejects.toThrow(/permission denied/);
+      await expect(app.query('select * from auth_sessions')).rejects.toThrow(/permission denied/);
+    } finally {
+      await app.end();
+    }
+  });
 });

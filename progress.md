@@ -2,6 +2,14 @@
 
 Newest first. Update after every finished task.
 
+## 2026-12-15: proposed fix, row-level security on the global tables (branch `fix/rls-global-tables`)
+
+Proposed, not merged or applied
+- Supabase's security advisor flags `users`, `otp_codes`, `auth_sessions`, `organizations`, `doctors` and `claim_requests` as readable and writable by anyone with the project's anon key, because row-level security is off on them. `doctor_medicines` from the branch below would join that list.
+- Migration `0004_global_tables_rls` turns row-level security on for all seven, gives `chamberline_app` read-only policies on `users`, `organizations` and `doctors` (the reads it already had), removes every grant from Supabase's `anon` and `authenticated` roles (skipped where those roles don't exist), and pins `app_current_org()`'s search path.
+- Checked: unit 17/17, e2e 14/14 including a new test that fails if any table has row-level security off; a scratch database with Supabase-style roles ended with no `anon`/`authenticated` grants.
+- Lands after `feature/patients-appointments-prescriptions` (it is built on that branch). Run `npm run db:migrate` once both are merged.
+
 ## 2026-12-14: patients, appointments, queue additions and prescriptions (API)
 
 Done
