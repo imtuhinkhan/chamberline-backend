@@ -17,6 +17,7 @@ interface SessionPublic {
   orgName: string;
   delayMinutes: number;
   delayNote: string | null;
+  lastCallAt: Date | null;
   nowServing: number | null;
   averageConsultMinutes: number;
   line: { number: number; position: number }[];
@@ -46,6 +47,7 @@ export class PublicService {
           status: sessions.status,
           delayMinutes: sessions.delayMinutes,
           delayNote: sessions.delayNote,
+          lastCallAt: sessions.lastCallAt,
           nowServingSerialId: sessions.nowServingSerialId,
           doctorName: doctors.name,
           doctorSpecialty: doctors.specialty,
@@ -125,6 +127,8 @@ export class PublicService {
       sessionStatus: s.status,
       delay: s.delayMinutes > 0 ? { minutes: s.delayMinutes, note: s.delayNote } : null,
       nowServing: s.nowServing,
+      /** Changes on every call and recall; the screen flashes the number when it does. */
+      lastCallAt: s.lastCallAt,
       upcoming: s.upcoming,
       waiting: s.line.length,
       refreshSeconds: 10,

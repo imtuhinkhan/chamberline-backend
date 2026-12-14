@@ -2,6 +2,27 @@
 
 Newest first. Update after every finished task.
 
+## 2026-12-14: patients, appointments, queue additions and prescriptions (API)
+
+Done
+- Migrations `0002_patients_queue_prescriptions` and `0003_clinical_rls`: `serials.arrived_at`, `sessions.last_call_at`, `patients.updated_at`, new `prescriptions` (tenant, row-level security) and `doctor_medicines` tables. Existing walk-ins are back-filled as arrived.
+- Patients module: `GET /patients` (search by name or any phone format, filter by doctor, paged, visit count and last visit), `GET /patients/lookup` (moved from the queue module), `GET/PATCH /patients/:id` (profile, consent, visits, upcoming bookings), `POST /patients`, `GET /patients/export.csv` (admins, audited, formula-safe), consent give and withdraw. Doctor-only members see only their own patients.
+- Appointments: `GET /sittings/bookable` (generates the next days' sittings from the weekly schedules), `GET /appointments` (bookings from today on), booking through the existing serial endpoint with `source: phone` and `notify`, `POST /serials/:id/move` to another sitting (locks both sessions in id order), sittings on past days refuse new serials. Booking SMS now says the day, the centre and "come by about" time.
+- Queue desk additions: check-in (`POST /serials/:id/arrive`), recall (`POST /sessions/:id/recall`, the TV gets `lastCallAt` to flash), calling a booked patient marks them arrived, `notify: false` to skip the SMS.
+- Prescriptions: encrypted content (AES-256-GCM, `CLINICAL_DATA_KEY`), drafts for the author only, finalize with a sanity check, locked versions and amendments, prescription per serial, patient prescription list with one-line summaries, view audit, the doctor's medicine shortlist for autocomplete. Consent is required first.
+- Seed: a doctor login (01811000002 / chamberline), bookings for the next days, a finalized prescription for Rahim Uddin.
+- Tests: 13 e2e scenarios (patients, bookings and moves, recall, the whole prescription life cycle incl. encryption at rest and cross-centre checks) and 17 unit tests, all passing. Build passes.
+
+To do on deploy
+- Set `CLINICAL_DATA_KEY` (openssl rand -base64 32) on every API server and keep it out of database backups.
+- Run `npm run db:migrate` on the Supabase dev database (not done from here).
+
+Next
+- Server-made Bangla prescription PDFs (Gotenberg) and an SMS link for the patient to download their own prescription.
+- Public booking from the doctor and centre pages (designs exist: `/dr/slug`), with an SMS code.
+- Patient merge (same person registered twice).
+- A medicine catalog to seed autocomplete once the source is chosen.
+
 ## 2026-12-13: share links and custom domains (paused for design)
 
 Paused

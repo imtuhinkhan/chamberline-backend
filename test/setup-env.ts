@@ -12,3 +12,4 @@ process.env.JWT_REFRESH_SECRET = 'test-refresh';
 process.env.OTP_SECRET = 'test-otp';
 process.env.OTP_DEV_ECHO = 'true';
 process.env.PUBLIC_WEB_URL = 'http://localhost:3000';
+process.env.CLINICAL_DATA_KEY = Buffer.alloc(32, 7).toString('base64');

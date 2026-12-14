@@ -1,8 +1,8 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, gte, isNull, lte, notInArray, sql } from 'drizzle-orm';
 import type { OrgContext } from '../../common/auth/auth.types';
 import { shortCode } from '../../common/random';
-import { weekdayOf } from '../../common/time';
+import { addDays, todayInDhaka, weekdayOf } from '../../common/time';
 import { DatabaseService, type Tx } from '../../database/database.service';
 import { chambers, doctors, memberships, schedules, serials, sessions } from '../../database/schema';
 import { AuditService } from '../audit/audit.service';
@@ -27,7 +27,7 @@ export interface SessionInput {
 }
 
 /** A doctor sees only their own sittings; desk staff and admins see all of the organization's. */
-function onlyOwnSessions(org: OrgContext) {
+export function onlyOwnSessions(org: OrgContext) {
   return org.doctorId !== null && org.roles.every((r) => r === 'doctor');
 }
 
@@ -103,7 +103,7 @@ export class SchedulingService {
   // ---------- Dated sessions ----------
 
   /** Creates the day's sessions from the weekly schedules, once. Safe to call on every read. */
-  private async ensureSessionsFor(tx: Tx, orgId: string, date: string) {
+  async ensureSessionsFor(tx: Tx, orgId: string, date: string) {
     const rules = await tx
       .select()
       .from(schedules)
@@ -181,6 +181,50 @@ export class SchedulingService {
       const [row] = await tx.update(sessions).set(input).where(eq(sessions.id, id)).returning();
       await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'session.update', entity: 'session', entityId: id });
       return row;
+    });
+  }
+
+  /**
+   * Sittings a patient can be booked into, from today forward: generated from the weekly
+   * schedules, not closed or cancelled, with how full each is and when the next serial
+   * would be seen (start time plus 8 minutes for each patient booked before them).
+   */
+  bookableSittings(org: OrgContext, q: { doctorId?: string; from?: string; days: number }) {
+    const today = todayInDhaka();
+    const from = q.from && q.from > today ? q.from : today;
+    const to = addDays(from, q.days - 1);
+    return this.db.tenant(org.id, async (tx) => {
+      for (let d = from; d <= to; d = addDays(d, 1)) await this.ensureSessionsFor(tx, org.id, d);
+      const own = onlyOwnSessions(org);
+      return tx
+        .select({
+          id: sessions.id,
+          date: sessions.date,
+          startTime: sessions.startTime,
+          endTime: sessions.endTime,
+          status: sessions.status,
+          cap: sessions.cap,
+          chamberId: sessions.chamberId,
+          chamberName: chambers.name,
+          chamberRoom: chambers.room,
+          doctorId: sessions.doctorId,
+          doctorName: doctors.name,
+          doctorSpecialty: doctors.specialty,
+          booked: sql<number>`(select count(*)::int from ${serials} s where s.session_id = ${sessions.id} and s.status <> 'cancelled')`,
+          nextNumber: sql<number>`${sessions.lastNumber} + 1`,
+        })
+        .from(sessions)
+        .innerJoin(chambers, eq(chambers.id, sessions.chamberId))
+        .innerJoin(doctors, eq(doctors.id, sessions.doctorId))
+        .where(
+          and(
+            gte(sessions.date, from),
+            lte(sessions.date, to),
+            notInArray(sessions.status, ['closed', 'cancelled']),
+            own ? eq(sessions.doctorId, org.doctorId!) : q.doctorId ? eq(sessions.doctorId, q.doctorId) : undefined,
+          ),
+        )
+        .orderBy(asc(sessions.date), asc(sessions.startTime), asc(doctors.name));
     });
   }
 }

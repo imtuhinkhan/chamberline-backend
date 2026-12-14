@@ -12,6 +12,8 @@ import { CacheModule } from './modules/cache/cache.module';
 import { HealthController } from './modules/health/health.controller';
 import { IdentityModule } from './modules/identity/identity.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
+import { PatientsModule } from './modules/patients/patients.module';
+import { PrescriptionsModule } from './modules/prescriptions/prescriptions.module';
 import { PublicModule } from './modules/public/public.module';
 import { QueueModule } from './modules/queue/queue.module';
 import { SchedulingModule } from './modules/scheduling/scheduling.module';
@@ -40,6 +42,8 @@ class AuthCoreModule {}
     TenancyModule,
     SchedulingModule,
     QueueModule,
+    PatientsModule,
+    PrescriptionsModule,
     PublicModule,
   ],
   controllers: [HealthController],

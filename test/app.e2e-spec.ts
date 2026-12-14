@@ -4,7 +4,7 @@ import { Pool } from 'pg';
 import request from 'supertest';
 import { io, Socket } from 'socket.io-client';
 import { AppModule } from '../src/app.module';
-import { todayInDhaka, weekdayOf } from '../src/common/time';
+import { addDays, todayInDhaka, weekdayOf } from '../src/common/time';
 import { runMigrations } from '../src/database/migrate';
 import { setupApp } from '../src/setup-app';
 
@@ -21,7 +21,7 @@ describe('Chamberline API (e2e)', () => {
     await runMigrations();
     const owner = new Pool({ connectionString: process.env.DATABASE_URL_OWNER });
     await owner.query(
-      `TRUNCATE audit_log, consents, serials, patients, sessions, schedules, memberships, chambers, claim_requests, doctors, organizations, auth_sessions, otp_codes, users CASCADE`,
+      `TRUNCATE audit_log, doctor_medicines, prescriptions, consents, serials, patients, sessions, schedules, memberships, chambers, claim_requests, doctors, organizations, auth_sessions, otp_codes, users CASCADE`,
     );
     await owner.end();
 
@@ -57,6 +57,12 @@ describe('Chamberline API (e2e)', () => {
         .set('Authorization', `Bearer ${token}`)
         .set(orgId ? { 'X-Org-Id': orgId } : {})
         .send(body ?? {}),
+    patch: (url: string, body?: object) =>
+      api
+        .patch(`/api/v1${url}`)
+        .set('Authorization', `Bearer ${token}`)
+        .set(orgId ? { 'X-Org-Id': orgId } : {})
+        .send(body ?? {}),
   });
 
   let centreA: { token: string; orgId: string; cookie: unknown };
@@ -64,6 +70,7 @@ describe('Chamberline API (e2e)', () => {
   let chamberId: string;
   let doctorId: string;
   let sessionId: string;
+  let doctorToken: string;
 
   it('signs up a centre and refreshes the session cookie', async () => {
     centreA = await signupCentre('01711000001', 'Popular Diagnostic Dhanmondi');
@@ -192,6 +199,7 @@ describe('Chamberline API (e2e)', () => {
     expect(res.body.doctor.status).toBe('claim_available');
     expect(res.body.doctor.addedBy).toBe('Popular Diagnostic Dhanmondi');
     const token = res.body.accessToken as string;
+    doctorToken = token;
 
     await as(token).post(`/doctor/claims/${res.body.doctor.claimId}/confirm`).expect(201);
     const me = await as(token).get('/me').expect(200);
@@ -219,6 +227,138 @@ describe('Chamberline API (e2e)', () => {
       .send({ phone: '01511000007', code, name: 'Kamal Hossain', password: 'password123', bmdcNumber: '77881' })
       .expect(201);
     expect(res.body.doctor).toMatchObject({ status: 'pending_review', reason: 'phone_mismatch' });
+  });
+
+  it('lists, finds, edits and exports patients, inside one centre only', async () => {
+    const a = as(centreA.token, centreA.orgId);
+    const list = await a.get('/patients').expect(200);
+    expect(list.body.total).toBe(3);
+    const rahim = list.body.items.find((p: { name: string }) => p.name === 'Rahim Uddin');
+    expect(rahim).toMatchObject({ visits: 1, last: { number: 1, status: 'done', doctorName: 'Dr. Farhana Rahman' } });
+
+    // Search by phone however it is typed, and by name.
+    expect((await a.get('/patients?q=01911000003').expect(200)).body.items).toHaveLength(1);
+    expect((await a.get('/patients?q=karima').expect(200)).body.items[0].name).toBe('Karima Begum');
+    expect((await a.get('/patients/lookup?q=8801911').expect(200)).body[0].id).toBe(rahim.id);
+
+    const edited = await a.patch(`/patients/${rahim.id}`, { ageYears: 55, sex: 'male' }).expect(200);
+    expect(edited.body).toMatchObject({ ageYears: 55, sex: 'male' });
+    const detail = await a.get(`/patients/${rahim.id}`).expect(200);
+    expect(detail.body.visits[0]).toMatchObject({ number: 1, status: 'done', chamberName: 'Room 4' });
+    expect(detail.body.consent).toBeNull();
+
+    const csv = await a.get('/patients/export.csv').expect(200);
+    expect(csv.headers['content-type']).toContain('text/csv');
+    expect(csv.text).toContain('"Rahim Uddin","01911000003","55","male"');
+
+    // Another centre cannot see or change this patient.
+    const b = as(centreB.token, centreB.orgId);
+    await b.get(`/patients/${rahim.id}`).expect(404);
+    await b.patch(`/patients/${rahim.id}`, { name: 'Hacked' }).expect(404);
+    expect((await b.get('/patients').expect(200)).body.total).toBe(0);
+  });
+
+  it('books ahead, checks in, recalls and moves a booking to another day', async () => {
+    const a = as(centreA.token, centreA.orgId);
+    const tomorrow = addDays(today, 1);
+    const later = addDays(today, 3);
+    const one = await a.post('/sessions', { chamberId, doctorId, date: tomorrow, startTime: '17:00', cap: 20 }).expect(201);
+    const two = await a.post('/sessions', { chamberId, doctorId, date: later, startTime: '18:00', cap: 20 }).expect(201);
+    const past = await a.post('/sessions', { chamberId, doctorId, date: addDays(today, -1), startTime: '18:00', cap: 20 }).expect(201);
+
+    const bookable = await a.get(`/sittings/bookable?doctorId=${doctorId}&days=5`).expect(200);
+    expect(bookable.body.map((x: { id: string }) => x.id)).toEqual(expect.arrayContaining([one.body.id, two.body.id]));
+    expect(bookable.body.map((x: { id: string }) => x.id)).not.toContain(past.body.id);
+
+    await a.post(`/sessions/${past.body.id}/serials`, { patient: { name: 'Too Late' } }).expect(409);
+
+    const booked = await a
+      .post(`/sessions/${one.body.id}/serials`, { patient: { name: 'Nasima Akter', phone: '01711222333' }, source: 'phone', notify: false })
+      .set('Idempotency-Key', 'book-nasima-0001')
+      .expect(201);
+    expect(booked.body.serial).toMatchObject({ number: 1, source: 'phone', arrivedAt: null });
+
+    const appts = await a.get('/appointments').expect(200);
+    const mine = appts.body.find((x: { id: string }) => x.id === booked.body.serial.id);
+    expect(mine).toMatchObject({ date: tomorrow, patientName: 'Nasima Akter', expectedAt: '5:00 PM' });
+
+    const arrived = await a.post(`/serials/${booked.body.serial.id}/arrive`, { arrived: true }).expect(200);
+    expect(arrived.body.snapshot.serials[0].arrivedAt).not.toBeNull();
+
+    const moved = await a.post(`/serials/${booked.body.serial.id}/move`, { toSessionId: two.body.id, notify: false }).expect(200);
+    expect(moved.body.serial).toMatchObject({ number: 1, status: 'waiting' });
+    expect(moved.body.snapshot.serials[0].status).toBe('cancelled');
+    const after = await a.get('/appointments').expect(200);
+    expect(after.body.filter((x: { patientName: string }) => x.patientName === 'Nasima Akter').map((x: { date: string }) => x.date)).toEqual([later]);
+
+    // Recall the patient with the doctor today: the waiting-room screen sees a new call time.
+    const before = (await api.get(`/api/v1/public/display/${(await a.get(`/sessions/${sessionId}/queue`)).body.session.displayCode}`)).body.lastCallAt;
+    const recalled = await a.post(`/sessions/${sessionId}/recall`).expect(200);
+    expect(new Date(recalled.body.snapshot.session.lastCallAt).getTime()).toBeGreaterThan(new Date(before).getTime());
+  });
+
+  it('lets only the doctor write, finalize and amend an encrypted prescription', async () => {
+    const doc = as(doctorToken, centreA.orgId);
+    const desk = as(centreA.token, centreA.orgId);
+
+    // A doctor-only member sees the patients from their own sittings.
+    const pts = await doc.get('/patients').expect(200);
+    const rahim = pts.body.items.find((p: { name: string }) => p.name === 'Rahim Uddin');
+    const serial1 = (await doc.get(`/sessions/${sessionId}/queue`).expect(200)).body.serials.find((s: { number: number }) => s.number === 1);
+
+    // The desk cannot write; consent comes first.
+    await desk.post('/prescriptions', { patientId: rahim.id, serialId: serial1.id }).expect(403);
+    const noConsent = await doc.post('/prescriptions', { patientId: rahim.id, serialId: serial1.id }).expect(409);
+    expect(noConsent.body.code).toBe('consent_required');
+    await desk.post(`/patients/${rahim.id}/consent`).expect(201);
+
+    const draft = await doc.post('/prescriptions', { patientId: rahim.id, serialId: serial1.id }).expect(201);
+    expect(draft.body).toMatchObject({ status: 'draft', version: 1, serial: { number: 1 } });
+    // Opening again for the same serial returns the same draft.
+    expect((await doc.post('/prescriptions', { patientId: rahim.id, serialId: serial1.id }).expect(201)).body.id).toBe(draft.body.id);
+    // Drafts are the doctor's alone.
+    await desk.get(`/prescriptions/${draft.body.id}`).expect(404);
+
+    await doc.post(`/prescriptions/${draft.body.id}/finalize`).expect(409); // empty
+    const content = {
+      complaints: 'Fever for 3 days',
+      vitals: { bp: '130/85', pulse: 92, tempF: 101.2 },
+      diagnosis: 'Viral fever',
+      medicines: [{ form: 'tab', name: 'Napa', strength: '500 mg', dose: '1+1+1', timing: 'after_meal', durationDays: 5 }],
+      tests: ['CBC'],
+      advice: 'প্রচুর পানি পান করবেন',
+      followUp: { inDays: 7 },
+    };
+    await doc.patch(`/prescriptions/${draft.body.id}`, { content: { ...content, vitals: { bp: '130-85' } } }).expect(400);
+    await doc.patch(`/prescriptions/${draft.body.id}`, { content }).expect(200);
+    const final = await doc.post(`/prescriptions/${draft.body.id}/finalize`).expect(200);
+    expect(final.body).toMatchObject({ status: 'final', content: { diagnosis: 'Viral fever', advice: 'প্রচুর পানি পান করবেন' } });
+    await doc.patch(`/prescriptions/${draft.body.id}`, { content }).expect(409); // locked
+
+    // The desk can now read and print it; centre B cannot.
+    expect((await desk.get(`/prescriptions/${draft.body.id}`).expect(200)).body.content.medicines[0].name).toBe('Napa');
+    expect((await desk.get(`/serials/${serial1.id}/prescription`).expect(200)).body).toMatchObject({ id: draft.body.id, status: 'final' });
+    await as(centreB.token, centreB.orgId).get(`/prescriptions/${draft.body.id}`).expect(404);
+
+    // Stored encrypted: the database never sees the diagnosis.
+    const system = new Pool({ connectionString: process.env.DATABASE_URL_SYSTEM });
+    const raw = await system.query('select content_enc from prescriptions where id = $1', [draft.body.id]);
+    await system.end();
+    expect(raw.rows[0].content_enc).not.toMatch(/Viral|Napa/);
+
+    // Amend: a new draft version; finalizing it supersedes the first.
+    const v2 = await doc.post(`/prescriptions/${draft.body.id}/amend`).expect(201);
+    expect(v2.body).toMatchObject({ status: 'draft', version: 2, supersedesId: draft.body.id });
+    await doc.post(`/prescriptions/${v2.body.id}/finalize`, { content: { ...content, diagnosis: 'Dengue fever' } }).expect(200);
+    const list = await desk.get(`/patients/${rahim.id}/prescriptions`).expect(200);
+    expect(list.body.map((x: { version: number; status: string }) => [x.version, x.status])).toEqual([
+      [2, 'final'],
+      [1, 'superseded'],
+    ]);
+    expect(list.body[0].diagnosis).toBe('Dengue fever');
+
+    // The doctor's medicine shortlist learned Napa.
+    expect((await doc.get('/prescriptions-medicines?q=na').expect(200)).body[0]).toMatchObject({ name: 'Napa', strength: '500 mg', dose: '1+1+1' });
   });
 
   it('stops the app role from reading across tenants even without a WHERE clause', async () => {

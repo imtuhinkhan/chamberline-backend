@@ -3,8 +3,9 @@
  *
  * Global tables (no org_id): users, otp_codes, auth_sessions, organizations, doctors, claim_requests.
  * Tenant tables (org_id + row-level security): chambers, memberships, schedules, sessions,
- * patients, serials, consents, audit_log. RLS policies live in the custom SQL migration
- * 0001_roles_and_rls.sql, not here.
+ * patients, serials, consents, prescriptions, audit_log. RLS policies live in the custom SQL
+ * migrations (0001_roles_and_rls.sql, 0003_clinical_rls.sql), not here.
+ * Global per-doctor table: doctor_medicines (the doctor's own medicine shortlist, no patient data).
  */
 import { sql } from 'drizzle-orm';
 import {
@@ -37,6 +38,7 @@ export const sessionStatus = pgEnum('session_status', ['scheduled', 'open', 'pau
 export const serialStatus = pgEnum('serial_status', ['waiting', 'called', 'done', 'no_show', 'cancelled']);
 export const serialSource = pgEnum('serial_source', ['walk_in', 'phone', 'online']);
 export const sex = pgEnum('sex', ['female', 'male', 'other']);
+export const prescriptionStatus = pgEnum('prescription_status', ['draft', 'final', 'superseded', 'discarded']);
 
 // ---------- Identity ----------
 
@@ -209,6 +211,8 @@ export const sessions = pgTable(
     delayMinutes: integer('delay_minutes').notNull().default(0),
     delayNote: text('delay_note'),
     displayCode: text('display_code').notNull().unique(),
+    /** Last time the desk called or recalled a patient; the waiting-room screen flashes on change. */
+    lastCallAt: timestamp('last_call_at', { withTimezone: true }),
     createdAt: createdAt(),
   },
   (t) => [
@@ -230,8 +234,9 @@ export const patients = pgTable(
     ageYears: smallint('age_years'),
     sex: sex('sex'),
     createdAt: createdAt(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index('patients_org_phone_idx').on(t.orgId, t.phone)],
+  (t) => [index('patients_org_phone_idx').on(t.orgId, t.phone), index('patients_org_name_idx').on(t.orgId, t.name)],
 );
 
 export const serials = pgTable(
@@ -247,6 +252,8 @@ export const serials = pgTable(
     source: serialSource('source').notNull().default('walk_in'),
     publicToken: text('public_token').notNull().unique(),
     idempotencyKey: text('idempotency_key'),
+    /** When the patient was at the centre. Walk-ins arrive when the serial is made; bookings when the desk checks them in. */
+    arrivedAt: timestamp('arrived_at', { withTimezone: true }),
     calledAt: timestamp('called_at', { withTimezone: true }),
     completedAt: timestamp('completed_at', { withTimezone: true }),
     createdBy: uuid('created_by').references(() => users.id),
@@ -256,6 +263,7 @@ export const serials = pgTable(
     uniqueIndex('serials_session_number_uq').on(t.sessionId, t.number),
     uniqueIndex('serials_org_idem_uq').on(t.orgId, t.idempotencyKey),
     index('serials_session_idx').on(t.sessionId, t.position),
+    index('serials_patient_idx').on(t.patientId),
   ],
 );
 
@@ -269,6 +277,58 @@ export const consents = pgTable('consents', {
   givenAt: timestamp('given_at', { withTimezone: true }).notNull().defaultNow(),
   withdrawnAt: timestamp('withdrawn_at', { withTimezone: true }),
 });
+
+// ---------- Prescriptions (phase 2) ----------
+
+/**
+ * A prescription is written by one doctor for one patient, usually during a serial.
+ * The clinical content is encrypted in the API (AES-256-GCM, see common/crypto.ts) before it
+ * reaches the database, so a database dump or backup holds no readable diagnosis or medicine.
+ * A finalized prescription is locked: changing it means an amendment, a new version that
+ * points at the one it replaces (supersedes_id), which then becomes 'superseded'.
+ */
+export const prescriptions = pgTable(
+  'prescriptions',
+  {
+    id: id(),
+    orgId: uuid('org_id').notNull().references(() => organizations.id),
+    patientId: uuid('patient_id').notNull().references(() => patients.id),
+    doctorId: uuid('doctor_id').notNull().references(() => doctors.id),
+    serialId: uuid('serial_id').references(() => serials.id),
+    version: integer('version').notNull().default(1),
+    supersedesId: uuid('supersedes_id'),
+    status: prescriptionStatus('status').notNull().default('draft'),
+    contentEnc: text('content_enc').notNull(),
+    keyVersion: smallint('key_version').notNull().default(1),
+    createdBy: uuid('created_by').references(() => users.id),
+    createdAt: createdAt(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    finalizedAt: timestamp('finalized_at', { withTimezone: true }),
+  },
+  (t) => [
+    index('prescriptions_patient_idx').on(t.orgId, t.patientId, t.createdAt),
+    index('prescriptions_serial_idx').on(t.serialId),
+    uniqueIndex('prescriptions_supersedes_uq').on(t.supersedesId),
+  ],
+);
+
+/** A doctor's own medicine shortlist, learned from their finalized prescriptions. Follows the doctor across organizations. */
+export const doctorMedicines = pgTable(
+  'doctor_medicines',
+  {
+    id: id(),
+    doctorId: uuid('doctor_id').notNull().references(() => doctors.id),
+    form: text('form'),
+    name: text('name').notNull(),
+    strength: text('strength').notNull().default(''), // '' not null, so the unique index catches repeats
+    dose: text('dose'),
+    timing: text('timing'),
+    durationDays: integer('duration_days'),
+    useCount: integer('use_count').notNull().default(1),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('doctor_medicines_uq').on(t.doctorId, t.name, t.strength)],
+);
 
 /** Append-only. The app role can insert and read its own org's rows, never update or delete. */
 export const auditLog = pgTable(

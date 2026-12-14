@@ -82,4 +82,15 @@ export class SchedulingController {
   ) {
     return this.scheduling.updateSession(org, user.id, id, body);
   }
+
+  /** Sittings open for booking from today (or `from`) for `days` days, generated from the weekly schedules. */
+  @Get('sittings/bookable')
+  @InOrg(...DESK_ROLES)
+  bookable(
+    @CurrentOrg() org: OrgContext,
+    @Query(new ZodPipe(z.object({ doctorId: zUuid.optional(), from: zDate.optional(), days: z.coerce.number().int().min(1).max(31).default(14) })))
+    q: { doctorId?: string; from?: string; days: number },
+  ) {
+    return this.scheduling.bookableSittings(org, q);
+  }
 }

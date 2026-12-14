@@ -1,10 +1,11 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, asc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, ilike, inArray, sql } from 'drizzle-orm';
 import type { OrgContext } from '../../common/auth/auth.types';
 import { publicToken } from '../../common/random';
+import { todayInDhaka } from '../../common/time';
 import { DatabaseService, type Tx } from '../../database/database.service';
-import { chambers, doctors, patients, serials, sessions } from '../../database/schema';
+import { chambers, doctors, organizations, patients, serials, sessions } from '../../database/schema';
 import { AuditService } from '../audit/audit.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { QueueEvents } from './queue.events';
@@ -12,6 +13,22 @@ import { QueueEvents } from './queue.events';
 export interface NewSerialInput {
   patient: { name: string; phone?: string | null; ageYears?: number | null; sex?: 'female' | 'male' | 'other' | null };
   source: 'walk_in' | 'phone' | 'online';
+  /** Text the patient their serial and live link. Defaults to true when there is a phone number. */
+  notify?: boolean;
+}
+
+/** "17:00:00" plus minutes → "5:56 PM" */
+export function clockAfter(start: string, minutes: number) {
+  const [h, m] = start.split(':').map(Number);
+  const total = h * 60 + m + minutes;
+  const hh = Math.floor(total / 60) % 24;
+  const mm = total % 60;
+  return `${hh % 12 === 0 ? 12 : hh % 12}:${String(mm).padStart(2, '0')} ${hh >= 12 ? 'PM' : 'AM'}`;
+}
+
+/** "2026-12-15" → "Tue 15 Dec" */
+function shortDate(date: string) {
+  return new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(`${date}T00:00:00Z`));
 }
 
 const DEFAULT_CONSULT_MINUTES = 8;
@@ -54,6 +71,7 @@ export class QueueService {
         displayCode: sessions.displayCode,
         nowServingSerialId: sessions.nowServingSerialId,
         lastNumber: sessions.lastNumber,
+        lastCallAt: sessions.lastCallAt,
         chamberName: chambers.name,
         chamberRoom: chambers.room,
         doctorId: doctors.id,
@@ -73,6 +91,7 @@ export class QueueService {
         position: serials.position,
         status: serials.status,
         source: serials.source,
+        arrivedAt: serials.arrivedAt,
         calledAt: serials.calledAt,
         completedAt: serials.completedAt,
         createdAt: serials.createdAt,
@@ -105,19 +124,6 @@ export class QueueService {
       nowServing: rows.find((r) => r.id === session.nowServingSerialId) ?? null,
       serials: rows,
     };
-  }
-
-  /** Patient look-up for the desk's add form: recent patients of this organization by phone or name. */
-  searchPatients(org: OrgContext, q: string) {
-    const term = q.trim();
-    return this.db.tenant(org.id, (tx) =>
-      tx
-        .select()
-        .from(patients)
-        .where(or(ilike(patients.phone, `%${term.replace(/^0/, '')}%`), ilike(patients.name, `%${term}%`)))
-        .orderBy(sql`${patients.createdAt} desc`)
-        .limit(8),
-    );
   }
 
   // ---------- Commands ----------
@@ -162,50 +168,74 @@ export class QueueService {
 
     let sms: { to: string; text: string } | null = null;
     const { result, snapshot } = await this.command(org, sessionId, async (tx) => {
-      const session = await this.lockSession(tx, sessionId);
-      if (session.status === 'closed' || session.status === 'cancelled') throw new ConflictException('This session is closed');
-      const [{ booked }] = await tx
-        .select({ booked: sql<number>`count(*)::int` })
-        .from(serials)
-        .where(and(eq(serials.sessionId, sessionId), sql`${serials.status} <> 'cancelled'`));
-      if (booked >= session.cap) throw new ConflictException(`Today's list is full (${session.cap} patients). Raise the limit to add more.`);
-
-      const patientId = await this.findOrCreatePatient(tx, org.id, input.patient);
-      const number = session.last_number + 1;
-      const [{ maxPos }] = await tx
-        .select({ maxPos: sql<number>`coalesce(max(${serials.position}), 0)::int` })
-        .from(serials)
-        .where(eq(serials.sessionId, sessionId));
-      const [serial] = await tx
-        .insert(serials)
-        .values({
-          orgId: org.id,
-          sessionId,
-          patientId,
-          number,
-          position: maxPos + 1,
-          source: input.source,
-          publicToken: publicToken(),
-          idempotencyKey: idempotencyKey ?? null,
-          createdBy: userId,
-        })
-        .returning();
-      await this.bump(tx, sessionId, { lastNumber: number });
-      await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'serial.create', entity: 'serial', entityId: serial.id, meta: { number } });
-
-      if (input.patient.phone) {
-        const [meta] = await tx
-          .select({ doctorName: doctors.name, date: sessions.date })
-          .from(sessions)
-          .innerJoin(doctors, eq(doctors.id, sessions.doctorId))
-          .where(eq(sessions.id, sessionId));
-        const link = `${this.config.get('PUBLIC_WEB_URL') ?? ''}/p/${serial.publicToken}`;
-        sms = { to: input.patient.phone, text: `Serial ${number} for Dr. ${meta.doctorName}, ${meta.date}. Live position: ${link}` };
-      }
+      const { serial, text } = await this.insertSerial(tx, org, userId, sessionId, {
+        patientId: await this.findOrCreatePatient(tx, org.id, input.patient),
+        source: input.source,
+        idempotencyKey: idempotencyKey ?? null,
+      });
+      if (input.patient.phone && input.notify !== false) sms = { to: input.patient.phone, text };
       return serial;
     });
-    if (sms) this.notifications.sendLater((sms as { to: string }).to, (sms as { text: string }).text);
+    const out = sms as { to: string; text: string } | null;
+    if (out) this.notifications.sendLater(out.to, out.text);
     return { serial: snapshot.serials.find((s) => s.id === result.id)!, snapshot, replayed: false };
+  }
+
+  /**
+   * Gives the next number in a locked session. Shared by a new serial and by moving a booking
+   * to another day. Returns the SMS text the patient should get (no clinical words, only the link).
+   */
+  private async insertSerial(
+    tx: Tx,
+    org: OrgContext,
+    userId: string,
+    sessionId: string,
+    p: { patientId: string; source: 'walk_in' | 'phone' | 'online'; idempotencyKey: string | null },
+  ) {
+    const session = await this.lockSession(tx, sessionId);
+    if (session.status === 'closed' || session.status === 'cancelled') throw new ConflictException('This sitting is closed');
+    const [meta] = await tx
+      .select({ doctorName: doctors.name, date: sessions.date, startTime: sessions.startTime, orgName: organizations.name })
+      .from(sessions)
+      .innerJoin(doctors, eq(doctors.id, sessions.doctorId))
+      .innerJoin(organizations, eq(organizations.id, sessions.orgId))
+      .where(eq(sessions.id, sessionId));
+    if (meta.date < todayInDhaka()) throw new ConflictException('This sitting was on an earlier day. Pick today or a later date.');
+    const [{ booked }] = await tx
+      .select({ booked: sql<number>`count(*)::int` })
+      .from(serials)
+      .where(and(eq(serials.sessionId, sessionId), sql`${serials.status} <> 'cancelled'`));
+    if (booked >= session.cap) throw new ConflictException(`This sitting is full (${session.cap} patients). Raise the limit to add more.`);
+
+    const number = session.last_number + 1;
+    const [{ maxPos }] = await tx
+      .select({ maxPos: sql<number>`coalesce(max(${serials.position}), 0)::int` })
+      .from(serials)
+      .where(eq(serials.sessionId, sessionId));
+    const [serial] = await tx
+      .insert(serials)
+      .values({
+        orgId: org.id,
+        sessionId,
+        patientId: p.patientId,
+        number,
+        position: maxPos + 1,
+        source: p.source,
+        publicToken: publicToken(),
+        idempotencyKey: p.idempotencyKey,
+        // A walk-in is standing at the desk; a booking checks in when they come.
+        arrivedAt: p.source === 'walk_in' ? new Date() : null,
+        createdBy: userId,
+      })
+      .returning();
+    await this.bump(tx, sessionId, { lastNumber: number });
+    await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'serial.create', entity: 'serial', entityId: serial.id, meta: { number } });
+
+    const link = `${this.config.get('PUBLIC_WEB_URL') ?? ''}/p/${serial.publicToken}`;
+    const when = meta.date === todayInDhaka() ? 'today' : shortDate(meta.date);
+    const comeBy = clockAfter(meta.startTime, (number - 1) * DEFAULT_CONSULT_MINUTES);
+    const text = `Serial ${number} for Dr. ${meta.doctorName}, ${when} at ${meta.orgName}. Come by about ${comeBy}. Live: ${link}`;
+    return { serial, text };
   }
 
   private async findOrCreatePatient(tx: Tx, orgId: string, p: NewSerialInput['patient']) {
@@ -239,8 +269,11 @@ export class QueueService {
         await this.bump(tx, sessionId, { nowServingSerialId: null, status: 'open' });
         return { called: null };
       }
-      await tx.update(serials).set({ status: 'called', calledAt: new Date() }).where(eq(serials.id, next.id));
-      await this.bump(tx, sessionId, { nowServingSerialId: next.id, status: 'open' });
+      await tx
+        .update(serials)
+        .set({ status: 'called', calledAt: new Date(), arrivedAt: sql`coalesce(${serials.arrivedAt}, now())` })
+        .where(eq(serials.id, next.id));
+      await this.bump(tx, sessionId, { nowServingSerialId: next.id, status: 'open', lastCallAt: new Date() });
       await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'serial.call', entity: 'serial', entityId: next.id });
       return { called: next.number };
     });
@@ -272,8 +305,11 @@ export class QueueService {
       const serial = await this.loadSerial(tx, serialId);
       if (serial.status !== 'waiting') throw new ConflictException(`Serial ${serial.number} is not waiting`);
       if (session.now_serving_serial_id !== serialId) await this.finishCurrent(tx, session.now_serving_serial_id);
-      await tx.update(serials).set({ status: 'called', calledAt: new Date() }).where(eq(serials.id, serialId));
-      await this.bump(tx, sessionId, { nowServingSerialId: serialId, status: 'open' });
+      await tx
+        .update(serials)
+        .set({ status: 'called', calledAt: new Date(), arrivedAt: sql`coalesce(${serials.arrivedAt}, now())` })
+        .where(eq(serials.id, serialId));
+      await this.bump(tx, sessionId, { nowServingSerialId: serialId, status: 'open', lastCallAt: new Date() });
       await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'serial.call', entity: 'serial', entityId: serialId });
       return { called: serial.number };
     });
@@ -344,6 +380,60 @@ export class QueueService {
       await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'serial.cancel', entity: 'serial', entityId: serialId });
       return { ok: true };
     });
+  }
+
+  /** Call the patient who is with the doctor again (they didn't hear). The waiting-room screen flashes the number. */
+  recall(org: OrgContext, userId: string, sessionId: string) {
+    return this.command(org, sessionId, async (tx) => {
+      const session = await this.lockSession(tx, sessionId);
+      if (!session.now_serving_serial_id) throw new ConflictException('Nobody has been called yet');
+      await this.bump(tx, sessionId, { lastCallAt: new Date() });
+      await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'serial.recall', entity: 'serial', entityId: session.now_serving_serial_id });
+      return { ok: true };
+    });
+  }
+
+  /** Check a booked patient in at the desk, or undo it. */
+  async arrive(org: OrgContext, userId: string, serialId: string, arrived: boolean) {
+    const sessionId = await this.sessionOfSerial(org, serialId);
+    return this.command(org, sessionId, async (tx) => {
+      await this.lockSession(tx, sessionId);
+      const serial = await this.loadSerial(tx, serialId);
+      if (serial.status !== 'waiting') throw new ConflictException(`Serial ${serial.number} is not waiting`);
+      await tx.update(serials).set({ arrivedAt: arrived ? new Date() : null }).where(eq(serials.id, serialId));
+      await this.bump(tx, sessionId);
+      await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: arrived ? 'serial.arrive' : 'serial.unarrive', entity: 'serial', entityId: serialId });
+      return { ok: true };
+    });
+  }
+
+  /**
+   * Move a booking to another sitting (another day or doctor's chamber): the old serial is
+   * cancelled and the patient gets the next number in the new one. Both sessions are locked in
+   * id order so two desks moving patients in opposite directions cannot deadlock.
+   */
+  async move(org: OrgContext, userId: string, serialId: string, toSessionId: string, notify: boolean) {
+    const fromSessionId = await this.sessionOfSerial(org, serialId);
+    if (fromSessionId === toSessionId) throw new ConflictException('The patient is already in this sitting');
+    let sms: { to: string; text: string } | null = null;
+    const out = await this.db.tenant(org.id, async (tx) => {
+      for (const id of [fromSessionId, toSessionId].sort()) await this.lockSession(tx, id);
+      const old = await this.loadSerial(tx, serialId);
+      if (old.status !== 'waiting') throw new ConflictException(`Serial ${old.number} is not waiting, so it cannot be moved`);
+      if (old.id === (await this.lockSession(tx, fromSessionId)).now_serving_serial_id) throw new ConflictException('This patient is with the doctor now');
+      const { serial, text } = await this.insertSerial(tx, org, userId, toSessionId, { patientId: old.patientId, source: old.source, idempotencyKey: null });
+      await tx.update(serials).set({ status: 'cancelled' }).where(eq(serials.id, serialId));
+      await this.bump(tx, fromSessionId);
+      await this.audit.record(tx, { orgId: org.id, actorUserId: userId, action: 'serial.move', entity: 'serial', entityId: serialId, meta: { to: serial.id } });
+      const [patient] = await tx.select({ phone: patients.phone }).from(patients).where(eq(patients.id, old.patientId));
+      if (patient?.phone && notify) sms = { to: patient.phone, text };
+      return { serialId: serial.id, from: await this.buildSnapshot(tx, fromSessionId), to: await this.buildSnapshot(tx, toSessionId) };
+    });
+    this.events.publish(fromSessionId, out.from);
+    this.events.publish(toSessionId, out.to);
+    const msg = sms as { to: string; text: string } | null;
+    if (msg) this.notifications.sendLater(msg.to, msg.text);
+    return { serial: out.to.serials.find((s) => s.id === out.serialId)!, snapshot: out.from, target: out.to };
   }
 
   setStatus(org: OrgContext, userId: string, sessionId: string, status: 'open' | 'paused' | 'closed' | 'cancelled') {

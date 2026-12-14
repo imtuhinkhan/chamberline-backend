@@ -15,6 +15,20 @@
       "when": 1797096528788,
       "tag": "0001_roles_and_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797241777016,
+      "tag": "0002_patients_queue_prescriptions",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797241787214,
+      "tag": "0003_clinical_rls",
+      "breakpoints": true
     }
   ]
 }
